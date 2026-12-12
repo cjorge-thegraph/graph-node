@@ -45,7 +45,31 @@ pub fn logger_with_levels(show_debug: bool, levels: Option<&str>) -> Logger {
     let use_color = io::stdout().is_terminal();
     let decorator = slog_term::TermDecorator::new().build();
     let drain = CustomFormat::new(decorator, use_color).fuse();
-    let drain = slog_envlogger::LogBuilder::new(drain)
+    let drain = filtered_async_drain(drain, show_debug, levels, ENV_VARS.log_channel_size);
+    Logger::root(drain, o!())
+}
+
+/// Sends records to `drain` through an async channel of `chan_size`
+/// records, after filtering them by level.
+///
+/// The level filter runs in the thread that logs, before the channel, so
+/// records below the configured level never take a slot in the channel or
+/// time on its worker thread. When the channel is full, new records are
+/// dropped and the number of dropped records is reported later.
+fn filtered_async_drain<D>(
+    drain: D,
+    show_debug: bool,
+    levels: Option<&str>,
+    chan_size: usize,
+) -> slog_envlogger::EnvLogger<Fuse<slog_async::Async>>
+where
+    D: Drain<Ok = (), Err = Never> + Send + 'static,
+{
+    let drain = slog_async::Async::new(drain)
+        .chan_size(chan_size)
+        .build()
+        .fuse();
+    slog_envlogger::LogBuilder::new(drain)
         .filter(
             None,
             if show_debug {
@@ -55,12 +79,7 @@ pub fn logger_with_levels(show_debug: bool, levels: Option<&str>) -> Logger {
             },
         )
         .parse(levels.unwrap_or(""))
-        .build();
-    let drain = slog_async::Async::new(drain)
-        .chan_size(20000)
         .build()
-        .fuse();
-    Logger::root(drain, o!())
 }
 
 pub fn discard() -> Logger {
@@ -439,4 +458,128 @@ fn test_escape_control_chars() {
         let escaped = escape_control_chars(input.to_string());
         assert_eq!(escaped, expected);
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Condvar, Mutex};
+
+    use super::*;
+
+    /// A drain that records `LEVEL message` for each record. It holds every
+    /// record until `open` is called, so the channel in front of it fills up.
+    #[derive(Clone)]
+    struct GatedDrain {
+        open: Arc<(Mutex<bool>, Condvar)>,
+        records: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl GatedDrain {
+        fn new(open: bool) -> Self {
+            GatedDrain {
+                open: Arc::new((Mutex::new(open), Condvar::new())),
+                records: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+
+        fn open(&self) {
+            let (lock, cvar) = &*self.open;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+
+        fn records(&self) -> Vec<String> {
+            self.records.lock().unwrap().clone()
+        }
+    }
+
+    impl Drain for GatedDrain {
+        type Ok = ();
+        type Err = Never;
+
+        fn log(&self, record: &Record, _: &OwnedKVList) -> result::Result<(), Never> {
+            let (lock, cvar) = &*self.open;
+            let _open = cvar
+                .wait_while(lock.lock().unwrap(), |open| !*open)
+                .unwrap();
+            self.records.lock().unwrap().push(format!(
+                "{} {}",
+                record.level().as_short_str(),
+                record.msg()
+            ));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn records_below_level_do_not_use_channel_capacity() {
+        const CHAN_SIZE: usize = 4;
+        let gated = GatedDrain::new(false);
+        let logger = Logger::root(
+            filtered_async_drain(gated.clone(), false, None, CHAN_SIZE),
+            o!(),
+        );
+
+        // The worker thread blocks on the first record; the rest wait in the
+        // channel. A burst of records below `info` far larger than the
+        // channel must not displace the `info` records.
+        info!(logger, "first");
+        for i in 0..10 * CHAN_SIZE {
+            trace!(logger, "trace {}", i);
+            debug!(logger, "debug {}", i);
+        }
+        info!(logger, "second");
+        info!(logger, "third");
+
+        gated.open();
+        // Dropping the logger waits for the worker to drain the channel
+        drop(logger);
+
+        assert_eq!(
+            gated.records(),
+            vec!["INFO first", "INFO second", "INFO third"]
+        );
+    }
+
+    #[test]
+    fn level_directives_still_apply() {
+        let gated = GatedDrain::new(true);
+        let logger = Logger::root(
+            filtered_async_drain(
+                gated.clone(),
+                true,
+                Some("warn,graph::log::tests=trace"),
+                CHAN_SIZE_FOR_DIRECTIVES,
+            ),
+            o!(),
+        );
+        trace!(logger, "trace");
+        debug!(logger, "debug");
+        drop(logger);
+        assert_eq!(gated.records(), vec!["TRCE trace", "DEBG debug"]);
+
+        let gated = GatedDrain::new(true);
+        let logger = Logger::root(
+            filtered_async_drain(gated.clone(), true, Some("warn"), CHAN_SIZE_FOR_DIRECTIVES),
+            o!(),
+        );
+        trace!(logger, "trace");
+        debug!(logger, "debug");
+        info!(logger, "info");
+        warn!(logger, "warn");
+        drop(logger);
+        assert_eq!(gated.records(), vec!["WARN warn"]);
+
+        let gated = GatedDrain::new(true);
+        let logger = Logger::root(
+            filtered_async_drain(gated.clone(), false, None, CHAN_SIZE_FOR_DIRECTIVES),
+            o!(),
+        );
+        debug!(logger, "debug");
+        info!(logger, "info");
+        drop(logger);
+        assert_eq!(gated.records(), vec!["INFO info"]);
+    }
+
+    const CHAN_SIZE_FOR_DIRECTIVES: usize = 100;
 }

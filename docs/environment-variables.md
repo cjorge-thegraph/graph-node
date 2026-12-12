@@ -181,6 +181,13 @@ those.
   done with GraphMan or via the PostgreSQL command line.
 - `GRAPH_LOG`: control log levels, the same way that `RUST_LOG` is described
   [here](https://docs.rs/env_logger/0.6.0/env_logger/)
+- `GRAPH_LOG_CHANNEL_SIZE`: Number of log records that can wait to be
+  written to the terminal. Records go through this channel to a single
+  thread that writes them out; when it is full, new records are dropped and
+  a `logger dropped messages due to channel overflow` error reports how many.
+  Records below the level set by `GRAPH_LOG` never enter the channel. The
+  channel is allocated up front, at roughly 100 bytes per record. Must be at
+  least 1. Defaults to 20000.
 - `THEGRAPH_STORE_POSTGRES_DIESEL_URL`: postgres instance used when running
   tests. Set to `postgresql://<DBUSER>:<DBPASSWORD>@<DBHOST>:<DBPORT>/<DBNAME>`
 - `GRAPH_KILL_IF_UNRESPONSIVE`: If set, the process will be killed if unresponsive.
